@@ -237,6 +237,8 @@ static int sprd_ssphy_set_vbus(struct usb_phy *x, int on)
 	/* (always: bc12_enabled may still go false at the end of the probe, after dwc3 got the PHY) */
 	mutex_lock(&phy->dpdm_lock);
 	was_host = phy->is_host;
+	dev_info(phy->dev, "set_vbus on=%d is_host=%d tca=%08x\n", on, phy->is_host,
+		 readl_relaxed(phy->base + 0x010));
 	if (on) {
 		regmap_write(phy->ana_g0l, REG_ANLG_PHY_G0L_ANALOG_USB20_USB20_TRIMMING,
 					phy->host_eye_pattern);
@@ -296,6 +298,8 @@ static int sprd_ssphy_set_vbus(struct usb_phy *x, int on)
 
 	/* the TCA routes the USB 2.0/SS lanes: it has to follow the new role, not the one at probe */
 	sprd_ssphy_tca_mode(phy);
+	dev_info(phy->dev, "set_vbus done is_host=%d tca=%08x\n", phy->is_host,
+		 readl_relaxed(phy->base + 0x010));
 
 	if (READ_ONCE(phy->bc12_enabled) && was_host != phy->is_host)
 		sprd_ssphy_bc12_role(phy);

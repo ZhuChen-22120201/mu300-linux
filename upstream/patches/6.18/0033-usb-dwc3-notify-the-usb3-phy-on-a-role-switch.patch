@@ -1,4 +1,4 @@
-usb: dwc3: tell the USB3 combo PHY about a role switch on UMS9620
+usb: dwc3: tell the USB3 combo PHY about a role switch on UMS9620 (debug build)
 
 The F50's Type-C TCA is configured in sprd_ssphy_init() from phy->is_host,
 which is false at probe (the port starts as a device). A role switch to host
@@ -10,12 +10,23 @@ Call otg_set_vbus() on the USB3 PHY as well, on UMS9620 only. Its set_vbus()
 sets the host eye pattern, the A-type ID and the D+/D- pull-downs, and (with
 the sprd-ssphy change) rewrites the TCA GCFG for the new role.
 
-Not tested on hardware yet: this is the first half of the F50 host-mode fix;
-the second half is in upstream/port/drivers/usb/phy/phy-sprd-ums9620-ssphy.c.
+DEBUG BUILD: prints usb2_phy/usb3_phy and the role on every role switch, and
+the sprd-ssphy change prints the TCA register before/after. Remove before
+merging.
 
 --- a/drivers/usb/dwc3/core.c
 +++ b/drivers/usb/dwc3/core.c
-@@ -246,6 +246,15 @@
+@@ -237,6 +237,9 @@
+ 
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+ 
++	dev_info(dwc->dev, "role switch: usb2_phy=%p usb3_phy=%p role=%u\n",
++		 dwc->usb2_phy, dwc->usb3_phy, desired_dr_role);
++
+ 	switch (desired_dr_role) {
+ 	case DWC3_GCTL_PRTCAP_HOST:
+ 		ret = dwc3_host_init(dwc);
+@@ -246,6 +249,15 @@
  			if (dwc->usb2_phy)
  				otg_set_vbus(dwc->usb2_phy->otg, true);
  
@@ -31,7 +42,7 @@ the second half is in upstream/port/drivers/usb/phy/phy-sprd-ums9620-ssphy.c.
  			for (i = 0; i < dwc->num_usb2_ports; i++)
  				phy_set_mode(dwc->usb2_generic_phy[i], PHY_MODE_USB_HOST);
  			for (i = 0; i < dwc->num_usb3_ports; i++)
-@@ -265,6 +274,10 @@
+@@ -265,6 +277,10 @@
  
  		if (dwc->usb2_phy)
  			otg_set_vbus(dwc->usb2_phy->otg, false);
