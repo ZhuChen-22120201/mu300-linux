@@ -200,6 +200,33 @@ static inline void sprd_ssphy_reset_core(struct sprd_ssphy *phy)
 }
 
 
+/*
+ * The TCA's mode follows the data role: bit 4 selects USB device mode, bit 0 the controller-synced mode.
+ * sprd_ssphy_init() wrote it once at probe, when the port was still a device; a role switch afterwards left the
+ * TCA on the device side, so a host-mode port never saw the device on the other end (F50 + a powered dock).
+ * The dwc3 calls this through otg_set_vbus() when the role changes (see sprd_ssphy_set_vbus()).
+ */
+static void sprd_ssphy_tca_mode(struct sprd_ssphy *phy)
+{
+	u32 reg;
+
+	/* TCA GCFG
+	bit1:0 => 2b01 op_mode = controller synced mode
+	bit3:2 => 2b00 reserved
+	bit4 = 1 => USB device mode
+	Bit31:5 => 0x0
+	*/
+	reg = readl_relaxed(phy->base + 0x010);
+	reg &= ~(0xffffffc0);
+	writel_relaxed(reg, phy->base + 0x010);
+	reg &= ~(BIT(0) | BIT(4));
+	if (phy->is_host)
+		reg |= BIT(0);
+	else
+		reg |= BIT(0) | BIT(4);
+	writel_relaxed(reg, phy->base + 0x010);
+}
+
 static int sprd_ssphy_set_vbus(struct usb_phy *x, int on)
 {
 	struct sprd_ssphy *phy = container_of(x, struct sprd_ssphy, phy);
@@ -266,6 +293,9 @@ static int sprd_ssphy_set_vbus(struct usb_phy *x, int on)
 		}
 		phy->is_host = false;
 	}
+
+	/* the TCA routes the USB 2.0/SS lanes: it has to follow the new role, not the one at probe */
+	sprd_ssphy_tca_mode(phy);
 
 	if (READ_ONCE(phy->bc12_enabled) && was_host != phy->is_host)
 		sprd_ssphy_bc12_role(phy);
@@ -432,21 +462,8 @@ static int sprd_ssphy_init(struct usb_phy *x)
 	reg |= BIT(0);
 	ret |= regmap_write(phy->ipa_usb31_dptx, TYPEC_DISABLE_ACK, reg);
 
-	/* TCA GCFG
-	bit1:0 => 2b01 op_mode = controller synced mode
-	bit3:2 => 2b00 reserved
-	bit4 = 1 => USB device mode
-	Bit31:5 => 0x0
-	*/
-	reg = readl_relaxed(phy->base + 0x010);
-	reg &= ~(0xffffffc0);
-	writel_relaxed(reg, phy->base + 0x010);
-	reg &= ~(BIT(0) | BIT(4));
-	if (phy->is_host)
-		reg |= BIT(0);
-	else
-		reg |= BIT(0) | BIT(4);
-	writel_relaxed(reg, phy->base + 0x010);
+	/* TCA GCFG: follows phy->is_host (the role at probe, and every role change through set_vbus) */
+	sprd_ssphy_tca_mode(phy);
 
 	/* TCA CTRLSYNCMODE CFG0 */
 	reg = readl_relaxed(phy->base + 0x020);

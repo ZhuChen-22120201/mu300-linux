@@ -1,0 +1,44 @@
+usb: dwc3: tell the USB3 combo PHY about a role switch on UMS9620
+
+The F50's Type-C TCA is configured in sprd_ssphy_init() from phy->is_host,
+which is false at probe (the port starts as a device). A role switch to host
+only called otg_set_vbus() on the legacy USB2 PHY, so the TCA stayed on the
+device side and a host-mode port never saw the dock's RTL8153 (no device on
+either xHCI bus, no eth0).
+
+Call otg_set_vbus() on the USB3 PHY as well, on UMS9620 only. Its set_vbus()
+sets the host eye pattern, the A-type ID and the D+/D- pull-downs, and (with
+the sprd-ssphy change) rewrites the TCA GCFG for the new role.
+
+Not tested on hardware yet: this is the first half of the F50 host-mode fix;
+the second half is in upstream/port/drivers/usb/phy/phy-sprd-ums9620-ssphy.c.
+
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -246,6 +246,15 @@
+ 			if (dwc->usb2_phy)
+ 				otg_set_vbus(dwc->usb2_phy->otg, true);
+ 
++			/*
++			 * UMS9620: the USB3 combo PHY's set_vbus() also routes the Type-C TCA. Without this a
++			 * role switch leaves the TCA on the device side, and a host-mode port sees no device at
++			 * all (F50 with a powered dock, the RTL8153 never enumerates).
++			 */
++			if (dwc->usb3_phy &&
++			    of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3"))
++				otg_set_vbus(dwc->usb3_phy->otg, true);
++
+ 			for (i = 0; i < dwc->num_usb2_ports; i++)
+ 				phy_set_mode(dwc->usb2_generic_phy[i], PHY_MODE_USB_HOST);
+ 			for (i = 0; i < dwc->num_usb3_ports; i++)
+@@ -265,6 +274,10 @@
+ 
+ 		if (dwc->usb2_phy)
+ 			otg_set_vbus(dwc->usb2_phy->otg, false);
++		/* UMS9620: back to the device side of the Type-C TCA (see the host branch above) */
++		if (dwc->usb3_phy &&
++		    of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3"))
++			otg_set_vbus(dwc->usb3_phy->otg, false);
+ 		phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
+ 		phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE);
+ 
