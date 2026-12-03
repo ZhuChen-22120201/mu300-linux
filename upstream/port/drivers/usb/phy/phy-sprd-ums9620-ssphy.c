@@ -57,7 +57,21 @@ struct sprd_ssphy {
 	struct mutex		dpdm_lock;
 	spinlock_t		bc12_event_lock;
 	struct delayed_work	bc12_work;
+	u32			typec_base;	/* the PMIC's Type-C block, 0 when there is none */
 };
+
+/*
+ * The USB 3 lanes' orientation. The bootloader latches it once from the AON's USB_SW, so a plug the other way round
+ * never enumerates (F50 + a powered dock, FINDINGS 205/341). The PMIC's Type-C block knows which CC the partner is
+ * on; with cc_orient the lanes follow it instead. cc_invert is for a board whose CC1 is the flipped side.
+ */
+static bool cc_orient = true;
+module_param(cc_orient, bool, 0644);
+MODULE_PARM_DESC(cc_orient, "Take the USB 3 lanes' orientation from the PMIC's Type-C CC pin, not the AON's USB_SW");
+
+static bool cc_invert;
+module_param(cc_invert, bool, 0644);
+MODULE_PARM_DESC(cc_invert, "Swap what the CC pin says: CC1 is the flipped side on this board");
 
 #define PHY_INIT_TIMEOUT 500
 
@@ -67,6 +81,17 @@ struct sprd_ssphy {
 #define PHY0_SRAM_BYPASS		(0X48)
 #define PHY_SRAM_INIT_CHECK_DONE	(0x74)
 #define TYPEC_DISABLE_ACK		(0xc08)
+
+/* the PMIC's Type-C block (sprd,sc27xx-typec at 0x380): sc27xx_typec.c reads the same two registers */
+#define SC27XX_TYPEC_STATUS		0x1c
+#define SC27XX_TYPEC_STATE_MASK		GENMASK(4, 0)
+#define SC27XX_TYPEC_ATTACHED_SNK	2
+#define SC27XX_TYPEC_ATTACHED_SRC	5
+#define SC2730_TYPEC_DBG1		0x60
+#define SC2730_TYPEC_CC_MASK		GENMASK(7, 0)
+#define TYPEC_CC1_DFP_CHECK		BIT(7)
+#define TYPEC_CC2_DFP_CHECK		BIT(3)
+#define TYPEC_CC1_UFP_CON		BIT(0)
 
 #define BIT_ANLG_PHY_G0L_ANALOG_USB20_USB20_VBUSVALID       0x02000000
 #define BIT_ANLG_PHY_G0L_ANALOG_USB20_USB20_TESTCLK         0x01000000
@@ -200,6 +225,71 @@ static inline void sprd_ssphy_reset_core(struct sprd_ssphy *phy)
 }
 
 
+/* Which CC the partner is on, from the PMIC's Type-C block: true when it is CC1. known = the block answered. */
+static bool sprd_ssphy_cc_cc1(struct sprd_ssphy *phy, bool *known)
+{
+	u32 st, cc;
+
+	*known = false;
+	if (!phy->typec_base)
+		return false;
+	if (regmap_read(phy->pmic, phy->typec_base + SC27XX_TYPEC_STATUS, &st))
+		return false;
+	st &= SC27XX_TYPEC_STATE_MASK;
+	if (st != SC27XX_TYPEC_ATTACHED_SNK && st != SC27XX_TYPEC_ATTACHED_SRC)
+		return false;
+	if (regmap_read(phy->pmic, phy->typec_base + SC2730_TYPEC_DBG1, &cc))
+		return false;
+	cc &= SC2730_TYPEC_CC_MASK;
+	*known = true;
+	/* DFP: the CC with the check bit; UFP: CC1 has its own bit, CC2 is its absence (sc27xx_typec.c) */
+	if (cc & (TYPEC_CC1_DFP_CHECK | TYPEC_CC2_DFP_CHECK))
+		return !!(cc & TYPEC_CC1_DFP_CHECK);
+	return !!(cc & TYPEC_CC1_UFP_CON);
+}
+
+/* The lanes as the plug has them: the PMIC's CC when it answers, else the AON's USB_SW (set = flipped). */
+static bool sprd_ssphy_lanes_normal(struct sprd_ssphy *phy, const char **from)
+{
+	bool known, normal;
+
+	if (cc_orient) {
+		normal = sprd_ssphy_cc_cc1(phy, &known);
+		if (known) {
+			*from = cc_invert ? "CC, inverted" : "CC";
+			return normal ^ cc_invert;
+		}
+	}
+
+	{
+		u32 boot_mode = 0;
+
+		regmap_read(phy->aon_apb, REG_AON_APB_BOOT_MODE, &boot_mode);
+		*from = "USB_SW";
+		return !(boot_mode & BIT(10));
+	}
+}
+
+/* TCA TCPC (0x14) and SYSMODE_CFG (0x18): mux on, valid, bit 2 = the lanes' orientation (ZTE's values) */
+static void sprd_ssphy_tca_lanes(struct sprd_ssphy *phy, bool normal)
+{
+	u32 v;
+
+	v = readl_relaxed(phy->base + 0x14);
+	v &= ~(BIT(2) | BIT(3));
+	v |= BIT(0) | BIT(1) | BIT(4);
+	if (normal)
+		v |= BIT(2);
+	writel_relaxed(v, phy->base + 0x14);
+
+	v = readl_relaxed(phy->base + 0x18);
+	if (normal)
+		v |= BIT(2);
+	else
+		v &= ~BIT(2);
+	writel_relaxed(v, phy->base + 0x18);
+}
+
 static int sprd_ssphy_set_vbus(struct usb_phy *x, int on)
 {
 	struct sprd_ssphy *phy = container_of(x, struct sprd_ssphy, phy);
@@ -237,6 +327,15 @@ static int sprd_ssphy_set_vbus(struct usb_phy *x, int on)
 			REG_ANLG_PHY_G0L_ANALOG_USB20_USB20_UTMI_CTL1,
 			msk, reg);
 		phy->is_host = true;
+
+		/* the lanes follow the plug, not the bootloader's latch: a dock plugged the other way round */
+		{
+			const char *from;
+			bool normal = sprd_ssphy_lanes_normal(phy, &from);
+
+			sprd_ssphy_tca_lanes(phy, normal);
+			dev_info(phy->dev, "USB 3 lanes: %s (%s)\n", normal ? "normal" : "flipped", from);
+		}
 	} else {
 		regmap_write(phy->ana_g0l, REG_ANLG_PHY_G0L_ANALOG_USB20_USB20_TRIMMING,
 					phy->device_eye_pattern);
@@ -471,25 +570,14 @@ static int sprd_ssphy_init(struct usb_phy *x)
 	reg |= BIT(0) | BIT(1);
 	writel_relaxed(reg, phy->base + 0x04);
 
-	/* usb3 switch port */
-	/* remove usbonly,add combophy for dp/usb */
-	ret |= regmap_read(phy->aon_apb, REG_AON_APB_BOOT_MODE, &reg);
-	msk = readl_relaxed(phy->base + 0x14);
-	if ((reg & BIT(10))) {
-		msk &= ~(BIT(2) | BIT(3));
-		msk |= BIT(0) | BIT(1) | BIT(4);
-	} else {
-		msk &= ~BIT(3);
-		msk |= BIT(0) | BIT(1) | BIT(2) | BIT(4);
-	}
-	writel_relaxed(msk, phy->base + 0x14);
+	/* usb3 switch port: the lanes as the plug has them (CC when the PMIC answers, else the AON's USB_SW) */
+	{
+		const char *from;
+		bool normal = sprd_ssphy_lanes_normal(phy, &from);
 
-	msk = readl_relaxed(phy->base + 0x18);
-	if (reg & BIT(10))
-		msk &= ~BIT(2);
-	else
-		msk |= BIT(2);
-	writel_relaxed(msk, phy->base + 0x18);
+		sprd_ssphy_tca_lanes(phy, normal);
+		dev_info(x->dev, "USB 3 lanes: %s (%s)\n", normal ? "normal" : "flipped", from);
+	}
 
 	msleep(10);
 	/* wait tca interrupt */
@@ -750,6 +838,18 @@ static int sprd_ssphy_otg_set_vbus(struct usb_otg *otg, bool on)
 	return sprd_ssphy_set_vbus(otg->usb_phy, on);
 }
 
+/* the PMIC's Type-C block: the node the U30 Air's PHY names, or the one both boards have (typec@380) */
+static u32 sprd_ssphy_typec_base(void)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, "sprd,sc27xx-typec");
+	u32 base = 0;
+
+	if (np && of_device_is_available(np) && of_property_read_u32(np, "reg", &base))
+		base = 0;
+	of_node_put(np);
+	return base;
+}
+
 static int sprd_ssphy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -814,6 +914,7 @@ static int sprd_ssphy_probe(struct platform_device *pdev)
 			   MASK_AON_APB_USB20_CTRL_MUX_REG, MASK_AON_APB_USB20_CTRL_MUX_REG);
 
 	platform_set_drvdata(pdev, phy);
+	phy->typec_base = sprd_ssphy_typec_base();
 	phy->dev = dev;
 	phy->phy.dev = dev;
 	phy->phy.label = "sprd-ssphy";

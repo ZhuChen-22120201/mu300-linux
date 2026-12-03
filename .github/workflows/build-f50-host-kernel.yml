@@ -1,0 +1,71 @@
+name: Build F50 host-mode kernel (6.18)
+
+# Builds the 6.18 kernel with the F50 Type-C lane-orientation patch (the lanes follow the PMIC's CC pin) on an
+# arm64 runner and publishes the mu300-update kernel bundle as a prerelease asset.
+
+on:
+  push:
+    branches: [f50-host-phy, f50-cc-orientation]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 340
+    env:
+      KV: "6.18.60"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lz4 cpio zip unzip >/dev/null
+          sudo python3 -m pip install -q lz4 || sudo python3 -m pip install -q --break-system-packages lz4
+          docker version --format 'docker {{.Server.Version}} {{.Server.Arch}}'
+          df -h / | tail -1
+
+      - name: Kernel 6.18 (Image + modules)
+        run: |
+          sudo -E docker build -t mu300-mainline-build upstream/
+          sudo -E docker volume create mu300-mainline
+          sudo -E docker run --rm -e KV="$KV" -v mu300-mainline:/src -v "$PWD/upstream":/work \
+            mu300-mainline-build bash /work/build.sh
+          sudo -E docker run --rm -e KV="$KV" -v mu300-mainline:/src -v "$PWD/upstream":/work \
+            mu300-mainline-build bash /work/build-modules.sh
+          ls upstream/out/modules/*.ko | wc -l
+          cat upstream/out/kernel.release 2>/dev/null || true
+
+      - name: Reference 5.4 bundle (busybox/logdw)
+        run: |
+          mkdir -p ref
+          curl -fL -o ref/mu300-kernel.tar.gz \
+            https://github.com/dikeckaan/mu300-linux/releases/latest/download/mu300-kernel.tar.gz
+          ls -l ref/mu300-kernel.tar.gz
+
+      - name: Bundle
+        run: |
+          sudo -E sh upstream/make-bundle.sh mu300-kernel-6.18.60-f50host.tar.gz ref/mu300-kernel.tar.gz
+          ls -l mu300-kernel-6.18.60-f50host.tar.gz
+          tar -tzf mu300-kernel-6.18.60-f50host.tar.gz | head -20
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mu300-kernel-6.18.60-f50host
+          path: mu300-kernel-6.18.60-f50host.tar.gz
+          if-no-files-found: error
+
+      - name: Prerelease asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="f50-host-$(date -u +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" mu300-kernel-6.18.60-f50host.tar.gz \
+            --repo "$GITHUB_REPOSITORY" --prerelease \
+            --title "F50 host-mode kernel test $TAG" \
+            --notes "6.18.60 + Type-C TCA role-switch patch (draft, not tested on hardware). Install with: MU300_KERNEL_BUNDLE=FILE mu300-update boot"
+          echo "release: $TAG"
