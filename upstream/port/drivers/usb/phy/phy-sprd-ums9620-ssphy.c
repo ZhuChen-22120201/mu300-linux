@@ -58,6 +58,8 @@ struct sprd_ssphy {
 	spinlock_t		bc12_event_lock;
 	struct delayed_work	bc12_work;
 	u32			typec_base;	/* the PMIC's Type-C block, 0 when there is none */
+	struct delayed_work	lanes_work;	/* the CC pin, when it was not attached yet at the role switch */
+	bool			lanes_cc;	/* the lanes were set from the CC pin, not from USB_SW */
 };
 
 /*
@@ -69,7 +71,7 @@ static bool cc_orient = true;
 module_param(cc_orient, bool, 0644);
 MODULE_PARM_DESC(cc_orient, "Take the USB 3 lanes' orientation from the PMIC's Type-C CC pin, not the AON's USB_SW");
 
-static bool cc_invert;
+static bool cc_invert = true;
 module_param(cc_invert, bool, 0644);
 MODULE_PARM_DESC(cc_invert, "Swap what the CC pin says: CC1 is the flipped side on this board");
 
@@ -248,15 +250,16 @@ static bool sprd_ssphy_cc_cc1(struct sprd_ssphy *phy, bool *known)
 	return !!(cc & TYPEC_CC1_UFP_CON);
 }
 
-/* The lanes as the plug has them: the PMIC's CC when it answers, else the AON's USB_SW (set = flipped). */
-static bool sprd_ssphy_lanes_normal(struct sprd_ssphy *phy, const char **from)
+/* The lanes as the plug has them: the PMIC's CC when it answers (from_cc), else the AON's USB_SW (set = flipped). */
+static bool sprd_ssphy_lanes_normal(struct sprd_ssphy *phy, bool *from_cc)
 {
 	bool known, normal;
 
+	*from_cc = false;
 	if (cc_orient) {
 		normal = sprd_ssphy_cc_cc1(phy, &known);
 		if (known) {
-			*from = cc_invert ? "CC, inverted" : "CC";
+			*from_cc = true;
 			return normal ^ cc_invert;
 		}
 	}
@@ -265,7 +268,6 @@ static bool sprd_ssphy_lanes_normal(struct sprd_ssphy *phy, const char **from)
 		u32 boot_mode = 0;
 
 		regmap_read(phy->aon_apb, REG_AON_APB_BOOT_MODE, &boot_mode);
-		*from = "USB_SW";
 		return !(boot_mode & BIT(10));
 	}
 }
@@ -288,6 +290,30 @@ static void sprd_ssphy_tca_lanes(struct sprd_ssphy *phy, bool normal)
 	else
 		v &= ~BIT(2);
 	writel_relaxed(v, phy->base + 0x18);
+}
+
+static void sprd_ssphy_apply_lanes(struct sprd_ssphy *phy, const char *why)
+{
+	bool from_cc, normal = sprd_ssphy_lanes_normal(phy, &from_cc);
+
+	sprd_ssphy_tca_lanes(phy, normal);
+	phy->lanes_cc = from_cc;
+	dev_info(phy->dev, "USB 3 lanes: %s (%s%s)\n", normal ? "normal" : "flipped",
+		 from_cc ? "CC" : "USB_SW", why);
+}
+
+/*
+ * The PMIC's Type-C block attaches a few seconds after the PHY probes, and the role switch to host can come before
+ * that: the lanes are then set from USB_SW, which is the bootloader's latch and wrong for half the plugs. Look again
+ * once the block has had the time, and set them from the CC pin.
+ */
+static void sprd_ssphy_lanes_work(struct work_struct *work)
+{
+	struct sprd_ssphy *phy = container_of(work, struct sprd_ssphy, lanes_work.work);
+
+	if (!READ_ONCE(phy->is_host) || phy->lanes_cc)
+		return;
+	sprd_ssphy_apply_lanes(phy, ", late");
 }
 
 static int sprd_ssphy_set_vbus(struct usb_phy *x, int on)
@@ -329,13 +355,9 @@ static int sprd_ssphy_set_vbus(struct usb_phy *x, int on)
 		phy->is_host = true;
 
 		/* the lanes follow the plug, not the bootloader's latch: a dock plugged the other way round */
-		{
-			const char *from;
-			bool normal = sprd_ssphy_lanes_normal(phy, &from);
-
-			sprd_ssphy_tca_lanes(phy, normal);
-			dev_info(phy->dev, "USB 3 lanes: %s (%s)\n", normal ? "normal" : "flipped", from);
-		}
+		sprd_ssphy_apply_lanes(phy, "");
+		if (!phy->lanes_cc)
+			schedule_delayed_work(&phy->lanes_work, msecs_to_jiffies(6000));
 	} else {
 		regmap_write(phy->ana_g0l, REG_ANLG_PHY_G0L_ANALOG_USB20_USB20_TRIMMING,
 					phy->device_eye_pattern);
@@ -571,13 +593,7 @@ static int sprd_ssphy_init(struct usb_phy *x)
 	writel_relaxed(reg, phy->base + 0x04);
 
 	/* usb3 switch port: the lanes as the plug has them (CC when the PMIC answers, else the AON's USB_SW) */
-	{
-		const char *from;
-		bool normal = sprd_ssphy_lanes_normal(phy, &from);
-
-		sprd_ssphy_tca_lanes(phy, normal);
-		dev_info(x->dev, "USB 3 lanes: %s (%s)\n", normal ? "normal" : "flipped", from);
-	}
+	sprd_ssphy_apply_lanes(phy, "");
 
 	msleep(10);
 	/* wait tca interrupt */
@@ -868,6 +884,7 @@ static int sprd_ssphy_probe(struct platform_device *pdev)
 	mutex_init(&phy->dpdm_lock);
 	spin_lock_init(&phy->bc12_event_lock);
 	INIT_DELAYED_WORK(&phy->bc12_work, sprd_ssphy_bc12_work);
+	INIT_DELAYED_WORK(&phy->lanes_work, sprd_ssphy_lanes_work);
 	atomic_set(&phy->bc12_generation, 1);
 
 	phy->base = devm_platform_ioremap_resource_byname(pdev, "phy_glb_regs");
@@ -987,13 +1004,17 @@ static void sprd_ssphy_bc12_stop(struct sprd_ssphy *phy)
 
 static void sprd_ssphy_shutdown_device(struct platform_device *pdev)
 {
-	sprd_ssphy_bc12_stop(platform_get_drvdata(pdev));
+	struct sprd_ssphy *phy = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&phy->lanes_work);
+	sprd_ssphy_bc12_stop(phy);
 }
 
 static void sprd_ssphy_remove(struct platform_device *pdev)
 {
 	struct sprd_ssphy *phy = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&phy->lanes_work);
 	sprd_ssphy_bc12_stop(phy);
 	usb_remove_phy(&phy->phy);
 }
